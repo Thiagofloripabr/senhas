@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https://api.github.com; img-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+<title>Cofre de Senhas — 100% local, sync no GitHub</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topo">
+  <h1>🔐 Cofre de Senhas</h1>
+  <p class="subtitulo">As suas senhas, cifradas no seu navegador. O GitHub só guarda o cofre cifrado.</p>
+  <p id="modoSync" class="modo">Modo local</p>
+</header>
+
+<main>
+  <p id="mensagem" class="mensagem" role="status" aria-live="polite"></p>
+
+  <!-- TELA DE BLOQUEIO -->
+  <section id="telaBloqueio" class="cartao">
+    <h2 id="tituloBloqueio">Criar cofre</h2>
+    <p id="textoBloqueio">Crie uma senha-mestra forte. Ela nunca sai deste navegador e não há recuperação se a perder.</p>
+    <form id="formBloqueio">
+      <label>Senha-mestra
+        <input type="password" id="senhaMestra" autocomplete="new-password" required minlength="8">
+      </label>
+      <label id="rotuloConfirmacao">Confirmar senha-mestra
+        <input type="password" id="confirmacaoSenhaMestra" autocomplete="new-password" required minlength="8">
+      </label>
+      <button type="submit" id="botaoBloqueio">Criar cofre</button>
+    </form>
+    <p class="erro" id="erroBloqueio"></p>
+    <div class="acoes-bloqueio">
+      <label class="botao-secundario">Importar cofre cifrado (vault.json)
+        <input type="file" id="importarBloqueio" accept=".json,application/json" hidden>
+      </label>
+    </div>
+  </section>
+
+  <!-- APP DESBLOQUEADO -->
+  <section id="app" hidden>
+    <div class="barra">
+      <input type="search" id="busca" placeholder="Buscar por site ou usuário…" aria-label="Buscar por site ou usuário">
+      <select id="filtroCategoria" aria-label="Filtrar por categoria">
+        <option value="">Todas as categorias</option>
+      </select>
+      <label class="favoritos"><input type="checkbox" id="somenteFavoritos"> Só favoritos</label>
+      <button id="botaoNovo" type="button">+ Nova senha</button>
+      <button id="botaoBloquear" type="button">Bloquear</button>
+    </div>
+
+    <!-- FORMULÁRIO DE ENTRADA -->
+    <section id="formEntrada" class="cartao" hidden>
+      <h2 id="tituloEntrada">Nova senha</h2>
+      <form id="formSenha">
+        <input type="hidden" id="entradaId">
+        <label>Site / serviço *
+          <input type="text" id="entradaSite" required maxlength="120">
+        </label>
+        <label>URL
+          <input type="url" id="entradaUrl" placeholder="https://…" maxlength="300">
+        </label>
+        <label>Usuário / e-mail *
+          <input type="text" id="entradaUsuario" required maxlength="200">
+        </label>
+        <label>Senha *
+          <span class="campo-senha">
+            <input type="password" id="entradaSenha" required maxlength="500">
+            <button type="button" id="mostrarSenhaForm">Mostrar</button>
+          </span>
+        </label>
+        <div class="gerador">
+          <strong>Gerador de senhas</strong>
+          <label>Tamanho <input type="number" id="tamanhoSenha" value="16" min="8" max="64"></label>
+          <label><input type="checkbox" id="genMaiusculas" checked> A–Z</label>
+          <label><input type="checkbox" id="genMinusculas" checked> a–z</label>
+          <label><input type="checkbox" id="genNumeros" checked> 0–9</label>
+          <label><input type="checkbox" id="genSimbolos" checked> Símbolos</label>
+          <button type="button" id="botaoGerar">Gerar senha</button>
+        </div>
+        <label>Categoria
+          <input type="text" id="entradaCategoria" placeholder="Ex.: E-mail, Banco, Redes sociais" maxlength="60">
+        </label>
+        <label>Notas
+          <textarea id="entradaNotas" rows="2" maxlength="1000"></textarea>
+        </label>
+        <label class="favoritos"><input type="checkbox" id="entradaFavorito"> Favorito</label>
+        <div class="acoes-form">
+          <button type="submit">Guardar</button>
+          <button type="button" id="botaoCancelarEntrada">Cancelar</button>
+        </div>
+      </form>
+    </section>
+
+    <p id="contador"></p>
+    <ul id="listaEntradas" class="lista"></ul>
+    <p id="listaVazia" class="vazio" hidden>Nenhuma senha guardada ainda. Clique em “+ Nova senha”.</p>
+
+    <!-- FERRAMENTAS -->
+    <section class="cartao">
+      <h2>Ferramentas</h2>
+      <div class="acoes">
+        <button id="botaoExportar" type="button">Exportar cofre cifrado (vault.json)</button>
+        <label class="botao-secundario">Importar cofre cifrado
+          <input type="file" id="importarApp" accept=".json,application/json" hidden>
+        </label>
+        <button id="botaoTrocarMestra" type="button">Trocar senha-mestra</button>
+      </div>
+      <form id="formTrocarMestra" hidden>
+        <label>Nova senha-mestra
+          <input type="password" id="novaSenhaMestra" required minlength="8" autocomplete="new-password">
+        </label>
+        <label>Confirmar nova senha-mestra
+          <input type="password" id="confirmacaoNovaMestra" required minlength="8" autocomplete="new-password">
+        </label>
+        <button type="submit">Trocar e re-cifrar o cofre</button>
+        <button type="button" id="cancelarTrocaMestra">Cancelar</button>
+      </form>
+      <p class="aviso">Trocar a senha-mestra re-cifra todo o cofre com um salt novo. A senha antiga deixa de funcionar.</p>
+    </section>
+
+    <!-- SYNC GITHUB -->
+    <section class="cartao">
+      <h2>Sync com o GitHub</h2>
+      <p>O cofre enviado é sempre o ficheiro cifrado. O token fica só nesta sessão do navegador (sessionStorage) — nunca em localStorage e nunca no repositório.</p>
+      <form id="formSync">
+        <label>Owner (usuário ou organização)
+          <input type="text" id="syncOwner" placeholder="ex.: Thiagofloripabr" autocomplete="off">
+        </label>
+        <label>Repositório do cofre (privado, separado do app)
+          <input type="text" id="syncRepo" placeholder="ex.: cofre-senhas" autocomplete="off">
+        </label>
+        <label>Token (Fine-grained PAT, só Contents: leitura e escrita neste repositório)
+          <input type="password" id="syncToken" autocomplete="off" placeholder="Cole o token aqui">
+        </label>
+        <div class="acoes">
+          <button type="button" id="botaoTestarSync">Testar conexão</button>
+          <button type="button" id="botaoBaixarSync">Baixar do GitHub</button>
+          <button type="button" id="botaoSincronizar">Sincronizar agora (enviar)</button>
+        </div>
+      </form>
+      <p id="statusSync" role="status"></p>
+    </section>
+  </section>
+</main>
+
+<footer>
+  <p>Sem servidor. Sem rastreio. Se perder a senha-mestra, perde o cofre — não há recuperação.</p>
+</footer>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

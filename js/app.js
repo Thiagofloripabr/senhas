@@ -1,0 +1,526 @@
+// js/app.js — Interface do Cofre de Senhas (ES module, sem dependências).
+// A senha-mestra e as entradas decifradas vivem só em memória e são apagadas
+// no bloqueio. O token do GitHub vive só em sessionStorage.
+// Nunca se regista aqui senha, senha-mestra ou token.
+
+import { encryptVault, decryptVault } from './crypto.js';
+import { fetchVault, saveVault, testConnection } from './github.js';
+
+const LOCAL_KEY = 'senhas.vault.v1';
+const SS_OWNER = 'senhas.github.owner';
+const SS_REPO = 'senhas.github.repo';
+const SS_TOKEN = 'senhas.github.token';
+const AUTO_LOCK_MS = 5 * 60 * 1000; // 5 minutos
+
+let masterPassword = null;
+let entries = [];
+let vaultObj = null;
+let inactivityTimer = null;
+const shownPasswords = new Set();
+
+const $ = (id) => document.getElementById(id);
+const mensagemEl = $('mensagem');
+const telaBloqueio = $('telaBloqueio');
+const appEl = $('app');
+
+function showMessage(text, type = '') {
+  mensagemEl.textContent = text;
+  mensagemEl.className = 'mensagem ' + type;
+}
+
+function showLockError(text) {
+  $('erroBloqueio').textContent = text;
+}
+
+function newId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function loadLocalVault() {
+  const raw = localStorage.getItem(LOCAL_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.version !== 1 || !parsed.salt || !parsed.iv || !parsed.ciphertext) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function updateLockScreen() {
+  const existing = loadLocalVault();
+  const isUnlock = Boolean(existing);
+  $('tituloBloqueio').textContent = isUnlock ? 'Abrir cofre' : 'Criar cofre';
+  $('textoBloqueio').textContent = isUnlock
+    ? 'Introduza a senha-mestra para abrir o cofre guardado neste navegador.'
+    : 'Crie uma senha-mestra forte. Ela nunca sai deste navegador e não há recuperação se a perder.';
+  $('rotuloConfirmacao').hidden = isUnlock;
+  $('confirmacaoSenhaMestra').required = !isUnlock;
+  $('botaoBloqueio').textContent = isUnlock ? 'Abrir cofre' : 'Criar cofre';
+  $('senhaMestra').value = '';
+  $('confirmacaoSenhaMestra').value = '';
+  showLockError('');
+}
+
+function showApp() {
+  telaBloqueio.hidden = true;
+  appEl.hidden = false;
+  render();
+  resetInactivityTimer();
+  updateSyncModeLabel();
+}
+
+function lock() {
+  masterPassword = null;
+  entries = [];
+  vaultObj = null;
+  shownPasswords.clear();
+  if (inactivityTimer) { clearTimeout(inactivityTimer); inactivityTimer = null; }
+  appEl.hidden = true;
+  telaBloqueio.hidden = false;
+  $('formEntrada').hidden = true;
+  $('formTrocarMestra').hidden = true;
+  updateLockScreen();
+  showMessage('Cofre bloqueado.', '');
+}
+
+function resetInactivityTimer() {
+  if (inactivityTimer) clearTimeout(inactivityTimer);
+  if (!masterPassword) return;
+  inactivityTimer = setTimeout(() => {
+    lock();
+    showMessage('Bloqueado automaticamente após 5 minutos sem atividade.', '');
+  }, AUTO_LOCK_MS);
+}
+
+['click', 'keydown', 'input', 'pointerdown'].forEach((evt) => {
+  document.addEventListener(evt, () => { if (masterPassword) resetInactivityTimer(); }, { passive: true });
+});
+
+async function saveLocal() {
+  vaultObj = await encryptVault(masterPassword, entries);
+  localStorage.setItem(LOCAL_KEY, JSON.stringify(vaultObj));
+}
+
+// ---------- Bloqueio / abertura ----------
+$('formBloqueio').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const password = $('senhaMestra').value;
+  const confirm = $('confirmacaoSenhaMestra').value;
+  const existing = loadLocalVault();
+  showLockError('');
+  if (password.length < 8) { showLockError('A senha-mestra precisa de pelo menos 8 caracteres.'); return; }
+  try {
+    if (existing) {
+      entries = await decryptVault(password, existing);
+      vaultObj = existing;
+      masterPassword = password;
+      showApp();
+      showMessage('Cofre aberto.', 'ok');
+    } else {
+      if (password !== confirm) { showLockError('A confirmação não coincide com a senha-mestra.'); return; }
+      masterPassword = password;
+      entries = [];
+      await saveLocal();
+      showApp();
+      showMessage('Cofre criado. Guarde a senha-mestra num lugar seguro — não há recuperação.', 'ok');
+    }
+  } catch {
+    showLockError('Senha-mestra incorreta ou cofre corrompido.');
+  }
+});
+
+// ---------- Renderização / CRUD ----------
+function getFilteredEntries() {
+  const q = $('busca').value.trim().toLowerCase();
+  const cat = $('filtroCategoria').value;
+  const onlyFav = $('somenteFavoritos').checked;
+  return entries.filter((en) => {
+    if (onlyFav && !en.favorito) return false;
+    if (cat && en.categoria !== cat) return false;
+    if (q && !(String(en.site).toLowerCase().includes(q) || String(en.usuario).toLowerCase().includes(q))) return false;
+    return true;
+  });
+}
+
+function rebuildCategoryFilter() {
+  const select = $('filtroCategoria');
+  const current = select.value;
+  const cats = [...new Set(entries.map((en) => en.categoria).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  select.innerHTML = '';
+  const all = document.createElement('option');
+  all.value = ''; all.textContent = 'Todas as categorias';
+  select.appendChild(all);
+  for (const cat of cats) {
+    const opt = document.createElement('option');
+    opt.value = cat; opt.textContent = cat;
+    select.appendChild(opt);
+  }
+  select.value = cats.includes(current) ? current : '';
+}
+
+function render() {
+  rebuildCategoryFilter();
+  const list = getFilteredEntries();
+  const ul = $('listaEntradas');
+  ul.innerHTML = '';
+  $('contador').textContent = list.length === entries.length
+    ? `${entries.length} ${entries.length === 1 ? 'senha guardada' : 'senhas guardadas'}`
+    : `${list.length} de ${entries.length} senhas`;
+  $('listaVazia').hidden = entries.length !== 0;
+
+  for (const en of list) {
+    const li = document.createElement('li');
+
+    const head = document.createElement('div');
+    head.className = 'cabecalho-entrada';
+    const site = document.createElement('span');
+    site.className = 'site';
+    site.textContent = (en.favorito ? '★ ' : '') + en.site;
+    head.appendChild(site);
+    if (en.categoria) {
+      const cat = document.createElement('span');
+      cat.className = 'categoria';
+      cat.textContent = en.categoria;
+      head.appendChild(cat);
+    }
+    li.appendChild(head);
+
+    const user = document.createElement('p');
+    user.className = 'detalhe';
+    user.textContent = 'Usuário: ' + en.usuario;
+    li.appendChild(user);
+
+    if (en.url) {
+      const urlP = document.createElement('p');
+      urlP.className = 'detalhe';
+      const a = document.createElement('a');
+      a.href = en.url; a.textContent = en.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      urlP.appendChild(a);
+      li.appendChild(urlP);
+    }
+
+    const senhaP = document.createElement('p');
+    senhaP.className = 'detalhe';
+    const senhaSpan = document.createElement('span');
+    senhaSpan.className = 'senha-mostrada';
+    senhaSpan.textContent = shownPasswords.has(en.id) ? en.senha : '••••••••';
+    senhaP.appendChild(document.createTextNode('Senha: '));
+    senhaP.appendChild(senhaSpan);
+    li.appendChild(senhaP);
+
+    if (en.notas) {
+      const notas = document.createElement('p');
+      notas.className = 'detalhe';
+      notas.textContent = 'Notas: ' + en.notas;
+      li.appendChild(notas);
+    }
+
+    const botoes = document.createElement('div');
+    botoes.className = 'botoes-entrada';
+
+    const btnMostrar = document.createElement('button');
+    btnMostrar.type = 'button';
+    btnMostrar.textContent = shownPasswords.has(en.id) ? 'Ocultar' : 'Mostrar';
+    btnMostrar.addEventListener('click', () => {
+      if (shownPasswords.has(en.id)) shownPasswords.delete(en.id); else shownPasswords.add(en.id);
+      render();
+    });
+    botoes.appendChild(btnMostrar);
+
+    const btnCopiar = document.createElement('button');
+    btnCopiar.type = 'button';
+    btnCopiar.textContent = 'Copiar senha';
+    btnCopiar.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(en.senha);
+        showMessage('Senha copiada.', 'ok');
+      } catch {
+        showMessage('Não foi possível copiar. Permita o acesso à área de transferência.', 'erro');
+      }
+    });
+    botoes.appendChild(btnCopiar);
+
+    const btnEditar = document.createElement('button');
+    btnEditar.type = 'button';
+    btnEditar.textContent = 'Editar';
+    btnEditar.addEventListener('click', () => openEntryForm(en));
+    botoes.appendChild(btnEditar);
+
+    const btnExcluir = document.createElement('button');
+    btnExcluir.type = 'button';
+    btnExcluir.className = 'excluir';
+    btnExcluir.textContent = 'Excluir';
+    btnExcluir.addEventListener('click', async () => {
+      if (!window.confirm(`Excluir a senha de “${en.site}”?`)) return;
+      entries = entries.filter((x) => x.id !== en.id);
+      shownPasswords.delete(en.id);
+      await saveLocal();
+      render();
+      showMessage('Entrada excluída.', 'ok');
+    });
+    botoes.appendChild(btnExcluir);
+
+    li.appendChild(botoes);
+    ul.appendChild(li);
+  }
+}
+
+$('busca').addEventListener('input', render);
+$('filtroCategoria').addEventListener('change', render);
+$('somenteFavoritos').addEventListener('change', render);
+
+function openEntryForm(en = null) {
+  $('formEntrada').hidden = false;
+  $('tituloEntrada').textContent = en ? 'Editar senha' : 'Nova senha';
+  $('entradaId').value = en ? en.id : '';
+  $('entradaSite').value = en ? en.site : '';
+  $('entradaUrl').value = en ? en.url : '';
+  $('entradaUsuario').value = en ? en.usuario : '';
+  $('entradaSenha').value = en ? en.senha : '';
+  $('entradaSenha').type = 'password';
+  $('mostrarSenhaForm').textContent = 'Mostrar';
+  $('entradaCategoria').value = en ? en.categoria : '';
+  $('entradaNotas').value = en ? en.notas : '';
+  $('entradaFavorito').checked = en ? Boolean(en.favorito) : false;
+  $('entradaSite').focus();
+}
+
+$('botaoNovo').addEventListener('click', () => openEntryForm(null));
+$('botaoCancelarEntrada').addEventListener('click', () => { $('formEntrada').hidden = true; });
+$('botaoBloquear').addEventListener('click', lock);
+
+$('mostrarSenhaForm').addEventListener('click', () => {
+  const input = $('entradaSenha');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  $('mostrarSenhaForm').textContent = show ? 'Ocultar' : 'Mostrar';
+});
+
+$('formSenha').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const id = $('entradaId').value;
+  const data = {
+    site: $('entradaSite').value.trim(),
+    url: $('entradaUrl').value.trim(),
+    usuario: $('entradaUsuario').value.trim(),
+    senha: $('entradaSenha').value,
+    categoria: $('entradaCategoria').value.trim(),
+    notas: $('entradaNotas').value.trim(),
+    favorito: $('entradaFavorito').checked,
+  };
+  if (!data.site || !data.usuario || !data.senha) {
+    showMessage('Preencha site, usuário e senha.', 'erro');
+    return;
+  }
+  const now = new Date().toISOString();
+  if (id) {
+    const idx = entries.findIndex((x) => x.id === id);
+    if (idx === -1) { showMessage('Entrada não encontrada.', 'erro'); return; }
+    entries[idx] = { ...entries[idx], ...data, atualizadoEm: now };
+  } else {
+    entries.push({ id: newId(), ...data, criadoEm: now, atualizadoEm: now });
+  }
+  await saveLocal();
+  $('formEntrada').hidden = true;
+  render();
+  showMessage('Senha guardada.', 'ok');
+});
+
+// ---------- Gerador de senhas ----------
+function generatePassword(length, sets) {
+  const pool = sets.join('');
+  if (!pool || length < 1) throw new Error('Escolha pelo menos um conjunto de caracteres.');
+  const values = new Uint32Array(length);
+  globalThis.crypto.getRandomValues(values);
+  const chars = Array.from(values, (v) => pool[v % pool.length]);
+  // Garante pelo menos um caractere de cada conjunto escolhido.
+  sets.forEach((set, i) => {
+    if (i < chars.length) chars[i] = set[values[i] % set.length];
+  });
+  return chars.join('');
+}
+
+$('botaoGerar').addEventListener('click', () => {
+  const length = Math.min(64, Math.max(8, Number($('tamanhoSenha').value) || 16));
+  const sets = [];
+  if ($('genMaiusculas').checked) sets.push('ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  if ($('genMinusculas').checked) sets.push('abcdefghijklmnopqrstuvwxyz');
+  if ($('genNumeros').checked) sets.push('0123456789');
+  if ($('genSimbolos').checked) sets.push('!@#$%^&*()-_=+[]{};:,.<>?');
+  try {
+    $('entradaSenha').value = generatePassword(length, sets);
+    $('entradaSenha').type = 'text';
+    $('mostrarSenhaForm').textContent = 'Ocultar';
+    showMessage('Senha gerada. Guarde a entrada para a registar no cofre.', 'ok');
+  } catch {
+    showMessage('Escolha pelo menos um conjunto de caracteres para gerar.', 'erro');
+  }
+});
+
+// ---------- Exportar / importar ----------
+function downloadJson(filename, obj) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+$('botaoExportar').addEventListener('click', () => {
+  if (!vaultObj) { showMessage('Não há cofre para exportar.', 'erro'); return; }
+  downloadJson('vault.json', vaultObj);
+  showMessage('Cofre cifrado exportado (vault.json).', 'ok');
+});
+
+async function importFile(file, fromLock) {
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    if (!parsed || parsed.version !== 1 || !parsed.salt || !parsed.iv || !parsed.ciphertext) {
+      throw new Error('Ficheiro inválido.');
+    }
+    if (fromLock) {
+      localStorage.setItem(LOCAL_KEY, JSON.stringify(parsed));
+      updateLockScreen();
+      showMessage('Cofre importado. Introduza a senha-mestra para o abrir.', 'ok');
+      return;
+    }
+    // No app desbloqueado: só substitui se decifrar com a senha-mestra atual.
+    const imported = await decryptVault(masterPassword, parsed);
+    if (!window.confirm('Substituir o cofre atual pelo ficheiro importado?')) return;
+    entries = imported;
+    await saveLocal();
+    render();
+    showMessage('Cofre importado.', 'ok');
+  } catch {
+    showMessage('Não foi possível importar: ficheiro inválido ou senha-mestra diferente.', 'erro');
+  }
+}
+
+$('importarApp').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (file) importFile(file, false);
+  e.target.value = '';
+});
+$('importarBloqueio').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (file) importFile(file, true);
+  e.target.value = '';
+});
+
+// ---------- Trocar senha-mestra ----------
+$('botaoTrocarMestra').addEventListener('click', () => { $('formTrocarMestra').hidden = false; });
+$('cancelarTrocaMestra').addEventListener('click', () => { $('formTrocarMestra').hidden = true; });
+$('formTrocarMestra').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const nova = $('novaSenhaMestra').value;
+  const confirm = $('confirmacaoNovaMestra').value;
+  if (nova.length < 8) { showMessage('A nova senha-mestra precisa de pelo menos 8 caracteres.', 'erro'); return; }
+  if (nova !== confirm) { showMessage('A confirmação não coincide.', 'erro'); return; }
+  masterPassword = nova;
+  await saveLocal(); // encryptVault gera salt novo a cada chamada
+  $('formTrocarMestra').hidden = true;
+  $('novaSenhaMestra').value = '';
+  $('confirmacaoNovaMestra').value = '';
+  showMessage('Senha-mestra trocada e cofre re-cifrado.', 'ok');
+});
+
+// ---------- Sync GitHub ----------
+function getSyncConfig() {
+  return {
+    owner: $('syncOwner').value.trim(),
+    repo: $('syncRepo').value.trim(),
+    token: $('syncToken').value.trim(),
+  };
+}
+
+function saveSyncConfigToSession() {
+  const cfg = getSyncConfig();
+  sessionStorage.setItem(SS_OWNER, cfg.owner);
+  sessionStorage.setItem(SS_REPO, cfg.repo);
+  sessionStorage.setItem(SS_TOKEN, cfg.token);
+}
+
+function loadSyncConfigFromSession() {
+  $('syncOwner').value = sessionStorage.getItem(SS_OWNER) || '';
+  $('syncRepo').value = sessionStorage.getItem(SS_REPO) || '';
+  $('syncToken').value = sessionStorage.getItem(SS_TOKEN) || '';
+  updateSyncModeLabel();
+}
+
+function updateSyncModeLabel() {
+  const owner = sessionStorage.getItem(SS_OWNER);
+  const repo = sessionStorage.getItem(SS_REPO);
+  const token = sessionStorage.getItem(SS_TOKEN);
+  $('modoSync').textContent = (owner && repo && token)
+    ? `Sync GitHub configurado: ${owner}/${repo}`
+    : 'Modo local';
+}
+
+$('botaoTestarSync').addEventListener('click', async () => {
+  saveSyncConfigToSession();
+  updateSyncModeLabel();
+  $('statusSync').textContent = 'A testar conexão…';
+  try {
+    const result = await testConnection(getSyncConfig());
+    $('statusSync').textContent = result.hasVault
+      ? 'Conexão OK. Já existe um vault.json neste repositório.'
+      : 'Conexão OK. Ainda não há vault.json neste repositório.';
+    showMessage('Conexão com o GitHub OK.', 'ok');
+  } catch (err) {
+    $('statusSync').textContent = err.message || 'Falha na conexão.';
+    showMessage('Falha ao testar a conexão com o GitHub.', 'erro');
+  }
+});
+
+$('botaoSincronizar').addEventListener('click', async () => {
+  saveSyncConfigToSession();
+  updateSyncModeLabel();
+  $('statusSync').textContent = 'A enviar cofre cifrado…';
+  try {
+    await saveLocal();
+    await saveVault({ ...getSyncConfig(), vaultObj });
+    $('statusSync').textContent = 'Cofre cifrado enviado para o GitHub.';
+    showMessage('Sincronizado com o GitHub.', 'ok');
+  } catch (err) {
+    $('statusSync').textContent = err.message || 'Falha ao sincronizar.';
+    showMessage('Falha ao sincronizar com o GitHub.', 'erro');
+  }
+});
+
+$('botaoBaixarSync').addEventListener('click', async () => {
+  saveSyncConfigToSession();
+  updateSyncModeLabel();
+  $('statusSync').textContent = 'A baixar cofre do GitHub…';
+  try {
+    const remote = await fetchVault(getSyncConfig());
+    if (!remote.exists) {
+      $('statusSync').textContent = 'Ainda não há vault.json neste repositório.';
+      return;
+    }
+    const imported = await decryptVault(masterPassword, remote.vaultObj);
+    if (entries.length > 0 && !window.confirm('Substituir o cofre local pela versão do GitHub?')) return;
+    entries = imported;
+    await saveLocal();
+    render();
+    $('statusSync').textContent = 'Cofre baixado do GitHub e guardado localmente.';
+    showMessage('Cofre baixado do GitHub.', 'ok');
+  } catch {
+    $('statusSync').textContent = 'Não foi possível baixar: cofre remoto inválido ou senha-mestra diferente.';
+    showMessage('Falha ao baixar o cofre do GitHub.', 'erro');
+  }
+});
+
+// ---------- Init ----------
+updateLockScreen();
+loadSyncConfigFromSession();
