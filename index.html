@@ -20,7 +20,8 @@
   <!-- TELA DE BLOQUEIO -->
   <section id="telaBloqueio" class="cartao">
     <h2 id="tituloBloqueio">Criar cofre</h2>
-    <p id="textoBloqueio">Crie uma senha-mestra forte. Ela nunca sai deste navegador e não há recuperação se a perder.</p>
+    <p id="textoBloqueio">Crie uma senha-mestra forte. Ela nunca sai deste navegador. Leia o aviso de recuperação assistida abaixo antes de guardar senhas.</p>
+    <p class="aviso"><strong>Recuperação assistida opcional — desligada por padrão.</strong> Sem você ativar, nenhum arquivo de recuperação é gerado, guardado, exportado ou sincronizado, e perder a senha-mestra perde o cofre, sem recuperação. Se você ativar dentro do app desbloqueado, o app gera junto ao cofre cifrado com a sua senha-mestra (vault.json) um arquivo de recuperação (vault-recovery.json) com as mesmas senhas, cifrado para uma chave do sistema. Quem guarda a chave privada desse sistema, fora do GitHub, <strong>consegue abrir esse arquivo de recuperação</strong> se você perder a sua senha-mestra e pedir ajuda. Ou seja: com a recuperação ativada, o cofre não é de conhecimento zero absoluto — você confia no responsável pelo sistema e na guarda offline dessa chave. Nenhuma senha é enviada em texto claro: os arquivos só contêm dados cifrados.</p>
     <form id="formBloqueio">
       <label>Senha-mestra
         <input type="password" id="senhaMestra" autocomplete="new-password" required minlength="8">
@@ -100,6 +101,12 @@
     <!-- FERRAMENTAS -->
     <section class="cartao">
       <h2>Ferramentas</h2>
+      <div class="recuperacao">
+        <h3>Recuperação assistida (opcional)</h3>
+        <p id="textoRecuperacao" class="aviso"></p>
+        <label class="favoritos"><input type="checkbox" id="ativarRecuperacao"> Ativar recuperação assistida neste navegador</label>
+        <p id="statusRecuperacao" class="aviso" role="status"></p>
+      </div>
       <div class="acoes">
         <button id="botaoExportar" type="button">Exportar cofre cifrado (vault.json)</button>
         <label class="botao-secundario">Importar cofre cifrado
@@ -123,7 +130,7 @@
     <!-- SYNC GITHUB -->
     <section class="cartao">
       <h2>Sync com o GitHub</h2>
-      <p>O cofre enviado é sempre o ficheiro cifrado. O token fica só nesta sessão do navegador (sessionStorage) — nunca em localStorage e nunca no repositório.</p>
+      <p id="textoSync">O arquivo enviado é sempre o cofre cifrado (vault.json). O token fica só nesta sessão do navegador (sessionStorage) — nunca em localStorage e nunca no repositório.</p>
       <form id="formSync">
         <label>Owner (usuário ou organização)
           <input type="text" id="syncOwner" placeholder="ex.: Thiagofloripabr" autocomplete="off">
@@ -146,7 +153,7 @@
 </main>
 
 <footer>
-  <p>Sem servidor. Sem rastreio. Se perder a senha-mestra, perde o cofre — não há recuperação.</p>
+  <p>Sem servidor. Sem rastreio. Recuperação assistida opcional e desligada por padrão: só se você ativar, o responsável pelo sistema, com a chave privada guardada offline, consegue abrir o arquivo de recuperação — veja o aviso na tela inicial.</p>
 </footer>
 
 <script type="module" src="js/app.js"></script>

@@ -6,12 +6,28 @@ O frontend roda inteiro no navegador (GitHub Pages). O GitHub também faz o pape
 
 > **A senha-mestra nunca sai do navegador. O GitHub só vê texto cifrado.**
 
+> **Recuperação assistida opcional (escrow) — desligada por padrão.**
+> Sem você ativar, nenhum arquivo de recuperação é gerado, guardado,
+> exportado ou sincronizado, e perder a senha-mestra perde o cofre,
+> sem recuperação. Se você ativar dentro do app desbloqueado, depois de
+> ler o aviso, o app passa a gerar junto ao cofre cifrado com a sua
+> senha-mestra (`vault.json`) um arquivo de recuperação
+> (`vault-recovery.json`) com as mesmas senhas, cifrado para uma chave
+> do sistema. Quem guarda a chave privada desse sistema, fora do
+> GitHub, **consegue abrir esse arquivo de recuperação** se você perder
+> a sua senha-mestra e pedir ajuda. Com a recuperação ativada, o cofre
+> não é de conhecimento zero absoluto: você está confiando no
+> responsável pelo sistema e na guarda offline dessa chave. Nenhuma
+> senha sua é enviada em texto claro: os arquivos só contêm dados
+> cifrados. A entrega do arquivo de recuperação ao repositório central
+> continua manual; ativar não envia nada sozinho para o responsável.
+
 ## Arquitetura em 2 repositórios
 
 | Repositório | Visibilidade | Conteúdo |
 |---|---|---|
 | App (este) | Público | `index.html`, `styles.css`, `js/` — só código estático |
-| Cofre | **Privado** | Só `vault.json` — o cofre cifrado |
+| Cofre | **Privado** | `vault.json` cifrado; `vault-recovery.json` cifrado só se você ativar a recuperação opcional |
 
 Separar os dois é intencional: o código pode ser público e auditável, enquanto o cofre fica num repositório privado, acessível só com o seu token.
 
@@ -27,9 +43,9 @@ Navegador (GitHub Pages)
 - **Cifra:** AES-256-GCM via WebCrypto, chave derivada com PBKDF2-SHA-256 (600.000 iterações).
 - **Salt:** 16 bytes aleatórios por cofre; **IV:** 12 bytes aleatórios a cada salvamento — dois salvamentos do mesmo conteúdo geram textos cifrados diferentes.
 - **Formato do cofre:** `{"version":1,"salt":"base64","iv":"base64","ciphertext":"base64"}`. O `ciphertext` cifra o JSON de todas as entradas.
-- **Zero-knowledge:** a senha-mestra e as senhas decifradas vivem só em memória. A senha-mestra nunca é enviada ao GitHub, nunca vai para `localStorage` e nunca é registrada em log.
+- **Senha-mestra local:** a senha-mestra e as senhas decifradas vivem só em memória. A senha-mestra nunca é enviada ao GitHub, nunca vai para `localStorage` e nunca é registrada em log. Sem ativar a recuperação, ninguém além de você abre o cofre; com ela ativada, vale o escrow acima.
 - **Token:** Fine-grained PAT com permissão só de Contents (leitura e escrita) no repositório do cofre. Fica só em `sessionStorage` (some ao fechar a aba) — nunca em `localStorage` e nunca no repositório.
-- **Sem recuperação:** se perder a senha-mestra, perde o cofre. Não há “esqueci a senha”. Exporte backups cifrados com frequência.
+- **Recuperação assistida opcional:** desligada por padrão, inclusive para quem já usava o app. Só depois de ativar em Ferramentas, com o cofre desbloqueado e confirmação explícita, o `vault-recovery.json` passa a ser regenerado junto ao `vault.json` a cada salvamento, exportação e sync, cifrado para a chave pública do sistema (RSA-OAEP). Só a chave privada offline do responsável decifra. A preferência fica neste navegador (`senhas.recovery.optin.v1`); importar outro cofre volta ao desligado. Desativar remove o arquivo local, para de gerar/exportar/sincronizar e, se houver sync configurado na sessão, tenta apagar o `vault-recovery.json` remoto do seu repositório do cofre — mas cópias já exportadas, sincronizadas ou entregues ao repositório central não são recolhidas automaticamente, e o histórico do Git mantém versões antigas. Se o arquivo não for gerado num salvamento com a recuperação ativada, o app avisa na tela, remove qualquer arquivo antigo desencontrado e não finge proteção.
 
 Leia o modelo de ameaças completo em [`docs/SEGURANCA.md`](docs/SEGURANCA.md) e o plano em [`docs/PLANO.md`](docs/PLANO.md).
 
@@ -41,7 +57,8 @@ Leia o modelo de ameaças completo em [`docs/SEGURANCA.md`](docs/SEGURANCA.md) e
 - Mostrar/ocultar senha e copiar senha
 - Gerador de senhas fortes (`crypto.getRandomValues`, tamanho e conjuntos configuráveis)
 - Bloqueio automático após 5 minutos sem atividade, limpando a chave da memória
-- Exportar cofre cifrado (`vault.json`) e importar arquivo cifrado
+- Recuperação assistida opcional (opt-in, desligada por padrão), com ativação só no app desbloqueado
+- Exportar o cofre cifrado (`vault.json`, mais o `vault-recovery.json` só se a recuperação estiver ativada) e importar arquivo cifrado
 - Trocar senha-mestra (re-cifra tudo com salt novo)
 - Sync com o GitHub: testar conexão, enviar e baixar o cofre cifrado
 
@@ -76,7 +93,8 @@ Não há nada em `.github/workflows/` neste projeto — o Pages publica direto d
 Comportamento:
 
 - **404 ao ler:** tratado como “ainda não há cofre no GitHub” — o primeiro envio cria o `vault.json`.
-- **Enviar:** cifra o cofre local e faz `PUT` no `vault.json` (com o `sha` atual quando o arquivo já existe).
+- **Enviar com a recuperação desligada (padrão):** só o `vault.json` cifrado é enviado.
+- **Enviar com a recuperação ativada:** `vault-recovery.json` e `vault.json` cifrados são enviados como par, recuperação primeiro, com aviso se o par não completar. A entrega ao repositório central de recuperação continua manual; o sync aqui é só para o repositório privado do próprio usuário.
 - **Baixar:** lê o `vault.json` remoto e decifra com a senha-mestra atual; se a senha for outra, falha sem expor nada.
 - **Sem configuração:** o app mostra “Modo local” e funciona só com o `localStorage`.
 
@@ -89,8 +107,9 @@ Comportamento:
 ├── .nojekyll           # Desativa o Jekyll no GitHub Pages
 ├── js/
 │   ├── crypto.js       # PBKDF2 + AES-256-GCM, exportável e testável no Node
-│   ├── github.js       # Contents API: ler, gravar e testar conexão
-│   └── app.js          # Interface, CRUD, gerador, bloqueio, sync
+│   ├── github.js       # Contents API: ler, gravar, apagar recovery e testar conexão
+│   ├── recovery.js     # Arquivo de recuperação opt-in, só cifragem p/ chave pública
+│   └── app.js          # Interface, CRUD, gerador, bloqueio, opt-in, sync
 ├── docs/
 │   ├── PLANO.md        # Plano completo
 │   └── SEGURANCA.md    # Modelo de ameaças

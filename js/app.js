@@ -1,12 +1,30 @@
 // js/app.js — Interface do Cofre de Senhas (ES module, sem dependências).
+// Recuperação assistida é OPT-IN, desligada por padrão: só depois de o
+// usuário ativar explicitamente dentro do app desbloqueado é que o
+// vault-recovery.json (cifrado para a chave pública do sistema, ver
+// recovery.js) passa a ser gerado junto ao vault.json no salvamento
+// local, na exportação e no sync com o GitHub. Sem ativação, nenhum
+// arquivo de recuperação é gerado, guardado, exportado ou sincronizado,
+// e qualquer recovery local antigo é removido. É escrow divulgado ao
+// usuário antes de ativar: quem guarda a chave privada offline consegue
+// abrir o arquivo de recuperação; sem ativar, perder a senha-mestra
+// perde o cofre. Falha ao gerar com o opt-in ligado remove o arquivo
+// antigo desencontrado e mostra erro, nunca finge proteção.
 // A senha-mestra e as entradas decifradas vivem só em memória e são apagadas
 // no bloqueio. O token do GitHub vive só em sessionStorage.
 // Nunca se regista aqui senha, senha-mestra ou token.
 
 import { encryptVault, decryptVault } from './crypto.js';
-import { fetchVault, saveVault, testConnection } from './github.js';
+import { fetchVault, saveVault, saveRecovery, deleteRecovery, testConnection } from './github.js';
+import { encryptRecovery, isRecoveryConfigured, RECOVERY_FILENAME } from './recovery.js';
 
 const LOCAL_KEY = 'senhas.vault.v1';
+const RECOVERY_LOCAL_KEY = 'senhas.recovery.v1';
+// Preferência do opt-in, neste navegador: '1' = ativado; ausente ou
+// qualquer outro valor = desligado (padrão, inclusive para quem já
+// usava o app). É só um booleano, sem dado do cofre. Importar outro
+// cofre apaga a preferência: o novo cofre começa desligado.
+const RECOVERY_OPTIN_KEY = 'senhas.recovery.optin.v1';
 const SS_OWNER = 'senhas.github.owner';
 const SS_REPO = 'senhas.github.repo';
 const SS_TOKEN = 'senhas.github.token';
@@ -15,6 +33,8 @@ const AUTO_LOCK_MS = 5 * 60 * 1000; // 5 minutos
 let masterPassword = null;
 let entries = [];
 let vaultObj = null;
+let recoveryObj = null; // só ciphertext; apagado no bloqueio por higiene
+let recoveryErrorState = false; // última geração com opt-in ligado falhou
 let inactivityTimer = null;
 const shownPasswords = new Set();
 
@@ -59,7 +79,7 @@ function updateLockScreen() {
   $('tituloBloqueio').textContent = isUnlock ? 'Abrir cofre' : 'Criar cofre';
   $('textoBloqueio').textContent = isUnlock
     ? 'Introduza a senha-mestra para abrir o cofre guardado neste navegador.'
-    : 'Crie uma senha-mestra forte. Ela nunca sai deste navegador e não há recuperação se a perder.';
+    : 'Crie uma senha-mestra forte. Ela nunca sai deste navegador. Leia o aviso de recuperação assistida abaixo antes de guardar senhas.';
   $('rotuloConfirmacao').hidden = isUnlock;
   $('confirmacaoSenhaMestra').required = !isUnlock;
   $('botaoBloqueio').textContent = isUnlock ? 'Abrir cofre' : 'Criar cofre';
@@ -76,6 +96,9 @@ function showApp() {
   // Repõe os campos de sync a partir do sessionStorage: lock() limpa-os
   // do DOM, mas a configuração da sessão mantém-se por desenho.
   loadSyncConfigFromSession();
+  // Idem para a recuperação: toggle, divulgação e estado só voltam ao
+  // DOM com o app desbloqueado; na tela de bloqueio nada disso aparece.
+  updateRecoveryUi();
 }
 
 // Esconder a tela não basta: sem isto, senhas mostradas, o formulário de
@@ -98,6 +121,13 @@ function scrubSensitiveDom() {
   $('entradaSenha').type = 'password';
   $('mostrarSenhaForm').textContent = 'Mostrar';
   $('statusSync').textContent = '';
+  // Recuperação: toggle, divulgação, estado e rótulos voltam ao neutro.
+  // A preferência guardada não aparece na tela de bloqueio.
+  $('ativarRecuperacao').checked = false;
+  $('textoRecuperacao').textContent = '';
+  $('statusRecuperacao').textContent = '';
+  $('botaoExportar').textContent = 'Exportar cofre cifrado (vault.json)';
+  $('textoSync').textContent = 'O arquivo enviado é sempre o cofre cifrado (vault.json). O token fica só nesta sessão do navegador (sessionStorage) — nunca em localStorage e nunca no repositório.';
   // As opções do filtro guardam os nomes das categorias do cofre e o
   // cabeçalho mostra owner/repo do sync: também são dados do cofre e
   // não devem ficar legíveis na tela de bloqueio. Ao reabrir, render()
@@ -117,6 +147,8 @@ function lock() {
   masterPassword = null;
   entries = [];
   vaultObj = null;
+  recoveryObj = null;
+  recoveryErrorState = false;
   shownPasswords.clear();
   if (inactivityTimer) { clearTimeout(inactivityTimer); inactivityTimer = null; }
   scrubSensitiveDom();
@@ -141,10 +173,166 @@ function resetInactivityTimer() {
   document.addEventListener(evt, () => { if (masterPassword) resetInactivityTimer(); }, { passive: true });
 });
 
-async function saveLocal() {
-  vaultObj = await encryptVault(masterPassword, entries);
-  localStorage.setItem(LOCAL_KEY, JSON.stringify(vaultObj));
+const RECOVERY_DISCLOSURE_TEXT =
+  'Recuperação assistida (escrow) — leia antes de ativar. Ao ativar, ' +
+  'o app passa a gerar, junto ao cofre cifrado com a sua senha-mestra ' +
+  '(vault.json), um arquivo de recuperação (vault-recovery.json) com as ' +
+  'mesmas senhas, cifrado para uma chave do sistema, no salvamento ' +
+  'local, na exportação e no sync. Quem guarda a chave privada desse ' +
+  'sistema, fora do GitHub, consegue abrir esse arquivo de recuperação ' +
+  'se você perder a sua senha-mestra e pedir ajuda. Ou seja: com a ' +
+  'recuperação ativada, o cofre não é de conhecimento zero absoluto — ' +
+  'você confia no responsável pelo sistema e na guarda offline dessa ' +
+  'chave. Sem ativar, nenhum arquivo de recuperação é gerado e perder ' +
+  'a senha-mestra perde o cofre, sem recuperação. Nenhuma senha é ' +
+  'enviada em texto claro: os arquivos só contêm dados cifrados. A ' +
+  'entrega do arquivo de recuperação ao repositório central continua ' +
+  'manual; ativar aqui não envia nada sozinho para o responsável.';
+
+function isRecoveryOptIn() {
+  return localStorage.getItem(RECOVERY_OPTIN_KEY) === '1';
 }
+
+function setRecoveryOptIn(enabled) {
+  if (enabled) localStorage.setItem(RECOVERY_OPTIN_KEY, '1');
+  else localStorage.removeItem(RECOVERY_OPTIN_KEY);
+}
+
+// Volta ao padrão desligado e remove o recovery local. Usado ao
+// desativar, ao criar um cofre novo e ao importar outro cofre: a
+// ativação consciente era para o cofre anterior, não para este.
+function resetRecoveryOptIn() {
+  setRecoveryOptIn(false);
+  recoveryObj = null;
+  recoveryErrorState = false;
+  localStorage.removeItem(RECOVERY_LOCAL_KEY);
+}
+
+function updateRecoveryUi() {
+  const enabled = isRecoveryOptIn();
+  $('ativarRecuperacao').checked = enabled;
+  $('textoRecuperacao').textContent = RECOVERY_DISCLOSURE_TEXT;
+  $('botaoExportar').textContent = enabled
+    ? 'Exportar cofre + recuperação cifrados'
+    : 'Exportar cofre cifrado (vault.json)';
+  $('textoSync').textContent = enabled
+    ? 'Recuperação ativada neste navegador: os arquivos enviados são os cifrados vault-recovery.json e vault.json, como par (recuperação primeiro). O token fica só nesta sessão do navegador (sessionStorage) — nunca em localStorage e nunca no repositório.'
+    : 'Recuperação desligada neste navegador: só o cofre cifrado (vault.json) é enviado. O token fica só nesta sessão do navegador (sessionStorage) — nunca em localStorage e nunca no repositório.';
+  if (!enabled) {
+    $('statusRecuperacao').textContent =
+      'Recuperação assistida desligada (padrão): nenhum arquivo de recuperação é gerado, guardado, exportado ou sincronizado. Perder a senha-mestra perde o cofre.';
+  } else if (recoveryErrorState) {
+    $('statusRecuperacao').textContent =
+      'Atenção: recuperação ativada, mas o arquivo de recuperação NÃO foi gerado no último salvamento e o antigo foi removido. Você não está protegido pela recuperação até um salvamento gerar o arquivo.';
+  } else if (!isRecoveryConfigured()) {
+    $('statusRecuperacao').textContent =
+      'Atenção: recuperação ativada, mas a chave pública do sistema não está configurada neste app. Nenhum arquivo de recuperação é gerado.';
+  } else {
+    $('statusRecuperacao').textContent =
+      'Recuperação assistida ativada neste navegador: vault-recovery.json é gerado junto ao cofre, cifrado para a chave do sistema.';
+  }
+}
+
+async function saveLocal() {
+  // Com o opt-in ligado, gera os dois arquivos a partir das entradas
+  // atuais ANTES de gravar qualquer um: um arquivo de recuperação velho
+  // restauraria senhas antigas, por isso nunca se reaproveita um
+  // recovery guardado sem regenerar, e uma falha a meio não pode deixar
+  // o par desencontrado em silêncio. Com o opt-in desligado (padrão),
+  // nenhum recovery é gerado e qualquer um antigo é removido.
+  const enabled = isRecoveryOptIn();
+  const novoVault = await encryptVault(masterPassword, entries);
+  let novoRecovery = null;
+  let recoveryError = null;
+  if (enabled) {
+    if (!isRecoveryConfigured()) {
+      recoveryError = new Error('Chave pública do sistema não configurada.');
+    } else {
+      try {
+        novoRecovery = await encryptRecovery(entries);
+      } catch (err) {
+        recoveryError = err;
+      }
+    }
+  }
+  vaultObj = novoVault;
+  localStorage.setItem(LOCAL_KEY, JSON.stringify(vaultObj));
+  if (novoRecovery) {
+    recoveryObj = novoRecovery;
+    recoveryErrorState = false;
+    localStorage.setItem(RECOVERY_LOCAL_KEY, JSON.stringify(recoveryObj));
+  } else {
+    recoveryObj = null;
+    recoveryErrorState = Boolean(enabled && recoveryError);
+    localStorage.removeItem(RECOVERY_LOCAL_KEY);
+  }
+  // Só atualiza a interface se o app estiver desbloqueado; na abertura,
+  // showApp() chama updateRecoveryUi() e mostra o estado já correto.
+  if (masterPassword && !appEl.hidden) updateRecoveryUi();
+  return { recoveryEnabled: enabled, recoveryOk: Boolean(novoRecovery) };
+}
+
+// Ativar/desativar só aqui, com o app desbloqueado, e só com
+// confirmação explícita depois da divulgação de escrow acima.
+$('ativarRecuperacao').addEventListener('change', async (e) => {
+  const querAtivar = e.target.checked;
+  if (querAtivar) {
+    if (!isRecoveryConfigured()) {
+      e.target.checked = false;
+      showMessage('Recuperação não configurada neste app: chave pública do sistema ausente. Nada foi ativado.', 'erro');
+      updateRecoveryUi();
+      return;
+    }
+    const confirmado = window.confirm(
+      'Ativar a recuperação assistida neste navegador?\n\n' +
+      'O app passará a gerar, junto ao seu cofre, um arquivo de recuperação com as mesmas senhas, cifrado para uma chave do sistema. ' +
+      'Quem guarda a chave privada desse sistema, fora do GitHub, consegue abrir esse arquivo se você perder a senha-mestra e pedir ajuda. ' +
+      'Com a recuperação ativada, o cofre não é de conhecimento zero absoluto.\n\n' +
+      'Sem ativar, nenhum arquivo de recuperação é gerado e perder a senha-mestra perde o cofre.'
+    );
+    if (!confirmado) {
+      e.target.checked = false;
+      updateRecoveryUi();
+      return;
+    }
+    setRecoveryOptIn(true);
+    const { recoveryOk } = await saveLocal();
+    updateRecoveryUi();
+    showMessage(recoveryOk
+      ? 'Recuperação assistida ativada e arquivo de recuperação gerado junto ao cofre.'
+      : 'Recuperação ativada, mas o arquivo de recuperação NÃO foi gerado. Veja o estado da recuperação.', recoveryOk ? 'ok' : 'erro');
+    return;
+  }
+  const confirmado = window.confirm(
+    'Desativar a recuperação assistida neste navegador?\n\n' +
+    'O arquivo de recuperação local será removido e o app para de gerar, exportar e sincronizar esse arquivo. ' +
+    'Cópias já exportadas, sincronizadas ou entregues ao repositório central não são recolhidas automaticamente, ' +
+    'e o histórico do Git mantém versões antigas. Se houver sync configurado nesta sessão, o app tenta apagar o ' +
+    'vault-recovery.json do seu repositório do cofre (nunca o vault.json).\n\n' +
+    'Sem recuperação, perder a senha-mestra perde o cofre.'
+  );
+  if (!confirmado) {
+    e.target.checked = true;
+    updateRecoveryUi();
+    return;
+  }
+  resetRecoveryOptIn();
+  updateRecoveryUi();
+  const cfg = getSyncConfig();
+  if (cfg.owner && cfg.repo && cfg.token) {
+    try {
+      const result = await deleteRecovery(cfg);
+      showMessage(result.deleted
+        ? 'Recuperação desativada e vault-recovery.json remoto apagado do seu repositório do cofre. Cópias exportadas ou já entregues ao repositório central não foram recolhidas.'
+        : 'Recuperação desativada. Não havia vault-recovery.json remoto para apagar. Cópias exportadas ou já entregues ao repositório central não foram recolhidas.', 'ok');
+    } catch {
+      showMessage('Recuperação desativada neste navegador, mas NÃO foi possível apagar o vault-recovery.json remoto. Apague-o manualmente do seu repositório do cofre; cópias exportadas ou já entregues ao repositório central também não foram recolhidas.', 'erro');
+    }
+  } else {
+    showMessage('Recuperação desativada e arquivo local removido. Cópias já exportadas, sincronizadas ou entregues ao repositório central não foram recolhidas automaticamente.', 'ok');
+  }
+  updateRecoveryUi();
+});
 
 // ---------- Bloqueio / abertura ----------
 $('formBloqueio').addEventListener('submit', async (e) => {
@@ -159,15 +347,22 @@ $('formBloqueio').addEventListener('submit', async (e) => {
       entries = await decryptVault(password, existing);
       vaultObj = existing;
       masterPassword = password;
+      // Salvar já na abertura: com o opt-in ligado, regenera o par a
+      // partir das entradas atuais; desligado (padrão), remove qualquer
+      // recovery local antigo, inclusive de outro cofre importado.
+      await saveLocal();
       showApp();
       showMessage('Cofre aberto.', 'ok');
     } else {
       if (password !== confirm) { showLockError('A confirmação não coincide com a senha-mestra.'); return; }
+      // Cofre novo começa com a recuperação desligada, mesmo que uma
+      // preferência antiga tenha ficado neste navegador.
+      resetRecoveryOptIn();
       masterPassword = password;
       entries = [];
       await saveLocal();
       showApp();
-      showMessage('Cofre criado. Guarde a senha-mestra num lugar seguro — não há recuperação.', 'ok');
+      showMessage('Cofre criado. Guarde a senha-mestra num lugar seguro. A recuperação assistida está desligada por padrão.', 'ok');
     }
   } catch {
     showLockError('Senha-mestra incorreta ou cofre corrompido.');
@@ -414,10 +609,29 @@ function downloadJson(filename, obj) {
   URL.revokeObjectURL(url);
 }
 
-$('botaoExportar').addEventListener('click', () => {
+$('botaoExportar').addEventListener('click', async () => {
   if (!vaultObj) { showMessage('Não há cofre para exportar.', 'erro'); return; }
+  // Regenera a partir das entradas atuais antes de exportar. Com o
+  // opt-in ligado, vault.json e vault-recovery.json são do mesmo
+  // momento (nota: dois downloads seguidos podem pedir permissão de
+  // downloads múltiplos no navegador, ver NOTAS.md). Desligado, só o
+  // vault.json sai.
+  let resultado;
+  try {
+    resultado = await saveLocal();
+  } catch {
+    showMessage('Não foi possível preparar a exportação. Nada foi exportado.', 'erro');
+    return;
+  }
   downloadJson('vault.json', vaultObj);
-  showMessage('Cofre cifrado exportado (vault.json).', 'ok');
+  if (!resultado.recoveryEnabled) {
+    showMessage('Cofre cifrado exportado (vault.json). Recuperação desligada: nenhum arquivo de recuperação foi exportado.', 'ok');
+  } else if (recoveryObj) {
+    downloadJson(RECOVERY_FILENAME, recoveryObj);
+    showMessage('Cofre cifrado e arquivo de recuperação exportados. Confira se os dois downloads chegaram.', 'ok');
+  } else {
+    showMessage('Cofre cifrado exportado (vault.json), mas o arquivo de recuperação NÃO foi gerado. Você não está protegido pela recuperação — veja o estado dela.', 'erro');
+  }
 });
 
 async function importFile(file, fromLock) {
@@ -435,17 +649,23 @@ async function importFile(file, fromLock) {
         'Já existe um cofre guardado neste navegador. Importar este ficheiro vai substituí-lo e o cofre atual será perdido se você não tiver um vault.json exportado. Continuar?'
       )) return;
       localStorage.setItem(LOCAL_KEY, JSON.stringify(parsed));
+      // Cofre importado é outro cofre: a ativação anterior não vale
+      // para ele. Volta ao padrão desligado e remove o recovery antigo;
+      // um novo só é gerado se o usuário ativar de novo, já desbloqueado.
+      resetRecoveryOptIn();
       updateLockScreen();
-      showMessage('Cofre importado. Introduza a senha-mestra para o abrir.', 'ok');
+      showMessage('Cofre importado. Introduza a senha-mestra para o abrir. A recuperação assistida voltou a ficar desligada.', 'ok');
       return;
     }
     // No app desbloqueado: só substitui se decifrar com a senha-mestra atual.
     const imported = await decryptVault(masterPassword, parsed);
-    if (!window.confirm('Substituir o cofre atual pelo ficheiro importado?')) return;
+    if (!window.confirm('Substituir o cofre atual pelo ficheiro importado? A recuperação assistida volta a ficar desligada para o cofre importado.')) return;
     entries = imported;
+    resetRecoveryOptIn();
     await saveLocal();
     render();
-    showMessage('Cofre importado.', 'ok');
+    updateRecoveryUi();
+    showMessage('Cofre importado. Recuperação assistida desligada: ative de novo se quiser, depois de ler o aviso.', 'ok');
   } catch {
     showMessage('Não foi possível importar: ficheiro inválido ou senha-mestra diferente.', 'erro');
   }
@@ -532,10 +752,31 @@ $('botaoSincronizar').addEventListener('click', async () => {
   updateSyncModeLabel();
   $('statusSync').textContent = 'A enviar cofre cifrado…';
   try {
-    await saveLocal();
-    await saveVault({ ...getSyncConfig(), vaultObj });
-    $('statusSync').textContent = 'Cofre cifrado enviado para o GitHub.';
-    showMessage('Sincronizado com o GitHub.', 'ok');
+    const { recoveryEnabled, recoveryOk } = await saveLocal();
+    if (!recoveryEnabled) {
+      // Desligado: só o vault.json é enviado. Um vault-recovery.json
+      // remoto antigo não é atualizado nem apagado aqui; quem desativou
+      // a recuperação já teve a tentativa de remoção no ato de desativar.
+      await saveVault({ ...getSyncConfig(), vaultObj });
+      $('statusSync').textContent = 'Cofre cifrado enviado para o GitHub. Recuperação desligada: nenhum arquivo de recuperação foi enviado.';
+      showMessage('Sincronizado com o GitHub (só vault.json).', 'ok');
+      return;
+    }
+    if (!recoveryOk || !recoveryObj) {
+      throw new Error('Arquivo de recuperação não gerado; sync cancelado para não enviar o cofre sem o par nem deixar um recovery remoto antigo desencontrado. Veja o estado da recuperação.');
+    }
+    // Recuperação primeiro: se o segundo envio falhar, o arquivo de
+    // recuperação no GitHub é o mais novo (nunca um velho a fingir
+    // cobertura atual) e o erro abaixo diz exatamente o que falta.
+    await saveRecovery({ ...getSyncConfig(), recoveryObj });
+    try {
+      await saveVault({ ...getSyncConfig(), vaultObj });
+    } catch (err) {
+      $('statusSync').textContent = 'vault-recovery.json enviado, mas o vault.json falhou. Sincronize de novo para completar o par.';
+      throw err;
+    }
+    $('statusSync').textContent = 'Cofre cifrado e arquivo de recuperação enviados para o GitHub.';
+    showMessage('Sincronizado com o GitHub (vault.json + vault-recovery.json).', 'ok');
   } catch (err) {
     $('statusSync').textContent = err.message || 'Falha ao sincronizar.';
     showMessage('Falha ao sincronizar com o GitHub.', 'erro');
@@ -557,6 +798,7 @@ $('botaoBaixarSync').addEventListener('click', async () => {
     entries = imported;
     await saveLocal();
     render();
+    updateRecoveryUi();
     $('statusSync').textContent = 'Cofre baixado do GitHub e guardado localmente.';
     showMessage('Cofre baixado do GitHub.', 'ok');
   } catch {

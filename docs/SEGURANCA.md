@@ -12,7 +12,8 @@ O que este app protege — e contra quem:
 | Roubo do token do GitHub | Parcial | O atacante pode ler/sobrescrever o cofre **cifrado**, mas não decifrá-lo sem a senha-mestra. Revogue o token imediatamente |
 | Senha-mestra fraca + roubo do `vault.json` | Não, se a senha for fraca | Ataque offline de força bruta é possível. Use frase longa e única; PBKDF2 com 600.000 iterações só atrasa o ataque |
 | Malware / extensão maliciosa no navegador | Não | Nada protege a senha-mestra digitada num navegador comprometido. Use aparelho e navegador confiáveis |
-| Perda da senha-mestra | Não há recuperação | Por desenho. Veja a seção 5 |
+| Perda da senha-mestra | Só com recuperação ativada pelo usuário | Desligada por padrão: sem ativar, perde o cofre. Ativada: com o `vault-recovery.json` atual e a chave privada offline do responsável. Veja a seção 5 |
+| Responsável pelo sistema lê as senhas | **Só se o usuário ativou a recuperação** | É o desenho do escrow opt-in, divulgado antes de ativar. Sem ativar, nenhum arquivo de recuperação existe |
 
 ## 2. O que é cifrado
 
@@ -57,13 +58,48 @@ Crie em GitHub → Settings → Developer settings → Personal access tokens �
 
 Futuro (Fase 3): trocar o PAT digitado pelo OAuth Device Flow do GitHub, para não haver token de longa duração colado manualmente.
 
-## 5. Sem recuperação
+## 5. Recuperação assistida opcional (escrow, opt-in)
 
-Não existe “esqueci a senha-mestra”:
+Não existe “esqueci a senha-mestra” automático, e a senha-mestra não é
+guardada em lugar nenhum. A recuperação é uma opção do usuário,
+**desligada por padrão** para usuários novos e existentes:
 
-- a senha-mestra não é guardada em lugar nenhum;
-- não há e-mail de recuperação, pergunta secreta ou chave de recuperação no MVP;
-- perder a senha-mestra = perder o cofre, incluindo os backups cifrados exportados.
+- sem ativação explícita dentro do app desbloqueado, nenhum arquivo de
+  recuperação é gerado, guardado localmente, exportado ou
+  sincronizado, qualquer recovery local antigo é removido no próximo
+  salvamento/abertura, e perder a senha-mestra perde o cofre;
+- a ativação exige ler a divulgação de escrow e confirmar. A
+  preferência fica neste navegador (`senhas.recovery.optin.v1`, só um
+  booleano) e não aparece na tela de bloqueio; importar outro cofre
+  volta ao desligado e exige nova ativação consciente;
+- com a recuperação ativada, a cada salvamento, exportação e sync o
+  app regenera o `vault-recovery.json` junto ao `vault.json`,
+  cifrando as entradas para a **chave pública** do sistema
+  (RSA-OAEP-4096 + AES-256-GCM, `js/recovery.js`, módulo só de
+  cifragem);
+- só a **chave privada** correspondente, guardada offline pelo
+  responsável pelo sistema, decifra esse arquivo. Ela nunca entra no
+  app, em repositório, em chat ou em serviço online;
+- logo, com a recuperação ativada, o responsável **consegue abrir os
+  arquivos de recuperação** — o cofre não é de conhecimento zero
+  absoluto. Isso é divulgado na tela inicial, antes de ativar, no
+  README e aqui. Sem ativar, não há arquivo para abrir;
+- desativar remove o arquivo local, para de gerar/exportar/sincronizar
+  e, se houver sync configurado na sessão, tenta apagar o
+  `vault-recovery.json` remoto do repositório do próprio usuário
+  (nunca o `vault.json`), avisando se falhar. Cópias já exportadas,
+  sincronizadas ou entregues ao repositório central não são recolhidas
+  automaticamente, e o histórico do Git mantém versões antigas;
+- a entrega do arquivo ao repositório central continua manual; ativar
+  a recuperação não envia nada sozinho para o responsável;
+- a recuperação é manual: verificação de identidade fora do app,
+  decifragem offline e entrega de um cofre novo cifrado com uma
+  senha-mestra nova. A senha-mestra antiga nunca é revelada;
+- se o arquivo de recuperação estiver desatualizado, ausente ou a
+  chave privada offline se perder, a recuperação não funciona. O app
+  mostra o estado da recuperação e, se um salvamento com o opt-in
+  ligado não gerar o arquivo, remove o antigo e mostra erro para ele
+  não fingir cobertura atual.
 
 Mitigações práticas:
 
