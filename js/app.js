@@ -73,7 +73,44 @@ function showApp() {
   appEl.hidden = false;
   render();
   resetInactivityTimer();
-  updateSyncModeLabel();
+  // Repõe os campos de sync a partir do sessionStorage: lock() limpa-os
+  // do DOM, mas a configuração da sessão mantém-se por desenho.
+  loadSyncConfigFromSession();
+}
+
+// Esconder a tela não basta: sem isto, senhas mostradas, o formulário de
+// edição e o token do GitHub continuam em texto claro no DOM depois do
+// bloqueio (manual ou automático), legíveis por quem pegar no navegador.
+function scrubSensitiveDom() {
+  $('listaEntradas').innerHTML = '';
+  $('contador').textContent = '';
+  $('busca').value = '';
+  $('somenteFavoritos').checked = false;
+  for (const id of [
+    'entradaId', 'entradaSite', 'entradaUrl', 'entradaUsuario',
+    'entradaSenha', 'entradaCategoria', 'entradaNotas',
+    'novaSenhaMestra', 'confirmacaoNovaMestra',
+    'syncOwner', 'syncRepo', 'syncToken',
+  ]) {
+    $(id).value = '';
+  }
+  $('entradaFavorito').checked = false;
+  $('entradaSenha').type = 'password';
+  $('mostrarSenhaForm').textContent = 'Mostrar';
+  $('statusSync').textContent = '';
+  // As opções do filtro guardam os nomes das categorias do cofre e o
+  // cabeçalho mostra owner/repo do sync: também são dados do cofre e
+  // não devem ficar legíveis na tela de bloqueio. Ao reabrir, render()
+  // reconstrói as categorias e loadSyncConfigFromSession() repõe o rótulo.
+  const filtro = $('filtroCategoria');
+  filtro.innerHTML = '';
+  const todas = document.createElement('option');
+  todas.value = '';
+  todas.textContent = 'Todas as categorias';
+  filtro.appendChild(todas);
+  filtro.value = '';
+  $('modoSync').textContent = 'Modo local';
+  $('listaVazia').hidden = true;
 }
 
 function lock() {
@@ -82,6 +119,7 @@ function lock() {
   vaultObj = null;
   shownPasswords.clear();
   if (inactivityTimer) { clearTimeout(inactivityTimer); inactivityTimer = null; }
+  scrubSensitiveDom();
   appEl.hidden = true;
   telaBloqueio.hidden = false;
   $('formEntrada').hidden = true;
@@ -390,6 +428,12 @@ async function importFile(file, fromLock) {
       throw new Error('Ficheiro inválido.');
     }
     if (fromLock) {
+      // Na tela de bloqueio não dá para decifrar antes (ainda não há
+      // senha-mestra), então nunca substituir em silêncio: se já houver
+      // um cofre neste navegador, confirmar antes de sobrescrever.
+      if (loadLocalVault() && !window.confirm(
+        'Já existe um cofre guardado neste navegador. Importar este ficheiro vai substituí-lo e o cofre atual será perdido se você não tiver um vault.json exportado. Continuar?'
+      )) return;
       localStorage.setItem(LOCAL_KEY, JSON.stringify(parsed));
       updateLockScreen();
       showMessage('Cofre importado. Introduza a senha-mestra para o abrir.', 'ok');
@@ -522,5 +566,7 @@ $('botaoBaixarSync').addEventListener('click', async () => {
 });
 
 // ---------- Init ----------
+// Não carregar a configuração de sync aqui: preencheria o campo do token
+// no DOM (e o rótulo owner/repo no cabeçalho) já na tela de bloqueio,
+// antes de abrir o cofre. showApp() repõe tudo ao desbloquear.
 updateLockScreen();
-loadSyncConfigFromSession();
